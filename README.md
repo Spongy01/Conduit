@@ -1,14 +1,16 @@
 # Conduit
 
-A self-hosted LLM gateway for teams — one API, any provider, full control.
+A self-hosted LLM gateway for teams: one API, any provider, full control.
+
+**Companion project:** [conduit-cli](https://github.com/Spongy01/Conduit-cli) is a terminal client for this gateway. It lets you list the models your team key may use, chat interactively, or run one-shot prompts and pipes from scripts, all through the gateway and the models behind it.
 
 ---
 
 ## The Problem
 
-When a team starts using LLMs, the usual path is: each developer gets their own API key, calls providers directly, and nobody knows what's being spent or on which models. As usage grows, this becomes a mess — keys scattered across codebases, no way to enforce that a team only uses approved models, and a billing surprise at the end of the month.
+When a team starts using LLMs, the usual path is: each developer gets their own API key, calls providers directly, and nobody knows what's being spent or on which models. As usage grows, this becomes a mess. Keys end up scattered across codebases, nothing enforces that a team only uses approved models, and the month ends with a billing surprise.
 
-Conduit sits in front of your LLM providers and solves this. Teams get a single API key that routes through the gateway. An admin controls which models each team can access, sets rate limits, and enforces spending budgets — all without touching provider credentials.
+Conduit sits in front of your LLM providers and solves this. Teams get a single API key that routes through the gateway. An admin controls which models each team can access, sets rate limits, and enforces spending budgets, all without touching provider credentials.
 
 ---
 
@@ -45,33 +47,45 @@ Client Request
 ```
 
 **Stack:**
-- **FastAPI** — async API server
-- **PostgreSQL** — stores teams, models, and budget reservations (source of truth)
-- **Redis** — team config caching and the per-team rate limiter's token bucket
-- **asyncpg** — async PostgreSQL driver with connection pooling
-- **httpx** — async HTTP client for provider calls
+- **FastAPI**: async API server
+- **PostgreSQL**: stores teams, models, and budget reservations (source of truth)
+- **Redis**: team config caching and the per-team rate limiter's token bucket
+- **asyncpg**: async PostgreSQL driver with connection pooling
+- **httpx**: async HTTP client for provider calls
+- **Prometheus + Grafana**: metrics scraping and three provisioned dashboards (operations, business, performance)
+- **OpenTelemetry collector + Tempo**: distributed traces, tail-sampled in the collector and stored in Tempo
+
+---
+
+## Performance
+
+Results from Locust load tests run separately against the gateway:
+
+- **Throughput and overhead:** 100 RPS with under 2ms p95 gateway overhead.
+- **Rate limiting:** the Redis Lua token bucket limiter was verified manually under concurrent load at 1000, 450 and 500 RPM, with zero over-limit requests getting through.
 
 ---
 
 ## Features
 
 ### Implemented
-- **Multi-provider support** — OpenAI, Anthropic (Claude), Google Gemini, and Ollama (local models) via a common `BaseProvider` interface
-- **Per-team API keys** — each team authenticates with a Bearer token; keys are managed via the Admin API
-- **Model access control** — teams can only call models explicitly added to their `allowed_models` list
-- **Streaming + non-streaming** — both modes supported; upstream errors surface as an HTTP error before any bytes are streamed, rather than mid-stream
-- **Tiered fallback routing** — `allow_fallback` retries a request on another provider after a retryable failure (429/5xx or connection error); `allow_tier_downgrade` additionally allows dropping to a lower capability tier if no same-tier candidate is left. Non-retryable errors (400/401/403/422) are never retried
-- **Rate limiting** — per-team requests-per-minute cap enforced with a Redis-backed token bucket (atomic via a Lua script); returns `429` with a `Retry-After` header
-- **Budget enforcement** — cost is estimated and reserved against a team's `budget_limit` before every provider attempt, then reconciled against real token usage once the call completes; failed attempts release their reservation so fallback doesn't double-charge. (Automatic `budget_period` resets are not implemented yet — `current_spend` only ever decreases via settlement/release.)
-- **Redis-backed team config cache** — reads go through Redis (90s TTL) in front of Postgres; the gateway degrades to hitting Postgres directly if Redis is unavailable
-- **Admin API** — full CRUD for teams and models; protected by a separate admin key
-- **Cost & tier metadata** — models store `cost_per_input_token`/`cost_per_output_token` (for budget calculations) and a `tier` (for fallback ranking)
-- **Integration tests** — tests run against a real, running gateway instance backed by Postgres, Redis, and dummy provider servers (no mocks)
+- **Multi-provider support**: OpenAI, Anthropic (Claude), Google Gemini, and Ollama (local models) via a common `BaseProvider` interface
+- **Per-team API keys**: each team authenticates with a Bearer token; keys are managed via the Admin API
+- **Model access control**: teams can only call models explicitly added to their `allowed_models` list
+- **Streaming + non-streaming**: both modes are supported, and upstream errors surface as an HTTP error before any bytes are streamed, rather than mid-stream
+- **Tiered fallback routing**: `allow_fallback` retries a request on another provider after a retryable failure (429/5xx or connection error); `allow_tier_downgrade` additionally allows dropping to a lower capability tier if no same-tier candidate is left. Non-retryable errors (400/401/403/422) are never retried
+- **Rate limiting**: per-team requests-per-minute cap enforced with a Redis-backed token bucket (atomic via a Lua script); returns `429` with a `Retry-After` header
+- **Budget enforcement**: cost is estimated and reserved against a team's `budget_limit` before every provider attempt, then reconciled against real token usage once the call completes; failed attempts release their reservation so fallback doesn't double-charge. (Automatic `budget_period` resets are not implemented yet, so `current_spend` only ever decreases via settlement/release.)
+- **Redis-backed team config cache**: reads go through Redis (90s TTL) in front of Postgres; the gateway degrades to hitting Postgres directly if Redis is unavailable
+- **Admin API**: full CRUD for teams and models; protected by a separate admin key
+- **Cost & tier metadata**: models store `cost_per_input_token`/`cost_per_output_token` (for budget calculations) and a `tier` (for fallback ranking)
+- **Observability**: the gateway exports 11 Prometheus metrics (6 counters, 2 gauges, 3 histograms) labelled by team, provider and model. They cover request outcomes and latency, provider attempts, fallbacks, rate-limit rejections, cache hits and misses, in-flight requests, time to first token and budget utilization. OpenTelemetry traces cover auth, model access, rate limiting, routing and each provider attempt, plus auto-instrumented FastAPI, Redis, Postgres and httpx calls, for about 22 spans across streaming and non-streaming requests. The collector tail-samples traces: it keeps every error, every request slower than 2s, and 5% of the rest. Three Grafana dashboards are provisioned. See [`docs/observability.md`](docs/observability.md)
+- **Integration tests**: tests run against a real, running gateway instance backed by Postgres, Redis, and dummy provider servers (no mocks)
 
 ### Planned
-- **Automatic budget period resets** — `budget_period` (daily/monthly) is stored per team but not yet enforced; spend currently only resets via manual intervention
-- **Redis response caching** — cache identical requests to reduce upstream API calls and cost
-- **Usage logging & dashboard** — persist token counts and cost per request to Postgres for audit and per-team reporting
+- **Automatic budget period resets**: `budget_period` (daily/monthly) is stored per team but not yet enforced, so spend currently only resets via manual intervention
+- **Redis response caching**: cache identical requests to reduce upstream API calls and cost
+- **Usage logging & dashboard**: persist token counts and cost per request to Postgres for audit and per-team reporting
 
 ---
 
@@ -85,8 +99,8 @@ Client Request
 ### 1. Clone and configure
 
 ```bash
-git clone https://github.com/your-username/conduit.git
-cd conduit
+git clone https://github.com/Spongy01/Conduit.git
+cd Conduit
 ```
 
 Copy `.env.example` to `.env` and fill in real provider keys:
@@ -95,7 +109,7 @@ Copy `.env.example` to `.env` and fill in real provider keys:
 cp .env.example .env
 ```
 
-`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, and `GEMINI_BASE_URL` are also read (defaulting to each provider's real API) — mainly useful for pointing at the dummy provider servers under `tests/dummy_providers` during local development.
+`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, and `GEMINI_BASE_URL` are also read (defaulting to each provider's real API), which is mainly useful for pointing at the dummy provider servers under `tests/dummy_providers` during local development.
 
 ### 2. Start everything
 
@@ -163,6 +177,12 @@ curl http://localhost:8000/api/v1/models -H "Authorization: Bearer team-key-abc"
 
 ---
 
+## Deployment
+
+Conduit runs on AWS EC2 as the same Docker Compose stack described above, with an nginx front door in front of the gateway. Local models are served from my Mac and reached over Tailscale. Only the two public API paths, `/api/v1/chat/completion` and `/api/v1/models`, are exposed, while admin and Grafana stay private. See [`infra/aws-runbook.md`](infra/aws-runbook.md).
+
+---
+
 ## Admin API Reference
 
 | Method | Path | Description |
@@ -220,7 +240,7 @@ ADMIN_API_KEY=test-admin-key OPENAI_API_KEY=dummy ANTHROPIC_API_KEY=dummy GEMINI
 `infra/docker-compose.yaml` has three opt-in profiles on top of the base stack (gateway, Postgres, Redis, Prometheus, Grafana, otel-collector, Tempo), for when you want dummy providers, seed data, or load testing without running anything on the host.
 
 ```bash
-# Dummy OpenAI/Anthropic/Ollama servers on :8001/:8002/:8003 — the
+# Dummy OpenAI/Anthropic/Ollama servers on :8001/:8002/:8003. The
 # .env.example defaults already point the gateway at these, so
 # `docker compose up` with the dummy profile works with no edits.
 docker compose -f infra/docker-compose.yaml --profile dummy up -d
@@ -239,7 +259,6 @@ Profiles combine with each other and with the base stack, e.g. `--profile dummy 
 
 ## Roadmap
 
-- [ ] **Automatic budget period resets** — daily/monthly rollover of `current_spend` based on each team's `budget_period`
-- [ ] **Redis response caching** — cache identical requests to cut upstream calls and cost
-- [ ] **Usage dashboard** — per-team spend and request volume reporting, backed by persisted per-request usage logs
-- [ ] **Fix reservation constraint misattribution** — `create_team`'s duplicate-key error always blames `api_key`, even when `team_id` was the actual unique constraint that collided
+- [ ] **Automatic budget period resets**: daily/monthly rollover of `current_spend` based on each team's `budget_period`
+- [ ] **Redis response caching**: cache identical requests to cut upstream calls and cost
+- [ ] **Usage dashboard**: per-team spend and request volume reporting, backed by persisted per-request usage logs
